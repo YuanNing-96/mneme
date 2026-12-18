@@ -580,6 +580,27 @@ export const Config = z.object({
   hotMemoryEnabled: z.boolean().default(true),
   hotMemoryRounds: z.natural().min(1).max(50).default(5),
   hotMemoryMaxTokens: z.natural().min(200).max(32000).default(2000),
+
+  // 注入节奏（inject cadence）：默认关 = 每帧重算（既有行为逐字节不变）。
+  // 打开后，记忆块只在四个时点重新渲染（宿主随即追加一份 runtime-context），
+  // 其余帧返回上一帧文本——宿主比较相等 → 不追加，旧快照仍留在会话历史里，
+  // 模型照样看得见记忆，只是不再逐帧刷新。
+  //   ① 上下文用量相对上次注入增长达到 `injectGrowthWindowPercent`% 的**窗口**；
+  //   ② 距上次注入累计 `injectMaxHumanTurns` 个人类回合（一条人类消息 = 一个回合
+  //      的起点；连续两条同句也算两条，口径简单可预期）；
+  //   ③ 宿主完成一次上下文压缩（`compaction/summary` / `compaction/prune` /
+  //      不带 error 的 `compaction/end`，与 continuity.js 同一判据）；
+  //   ④ 切换会话（含切回旧会话；子代理会话不参与该判据，见 session-gate.js）。
+  // 为什么是「不改文本」而不是「不注册 context」：宿主 RuntimeContextProjection
+  // 只对比 sections 文本，返回同一份即不追加。不注册会丢掉已有快照的语义，
+  // 且每帧仍在求值，省不下什么。
+  // 已知取舍：两次注入之间新写入的记忆、以及 preInjectGate（若开启）的滤除，
+  // 都要等到下一个注入点才进上下文；期间模型靠当前会话自身的上下文。
+  // 刻意**不进** LIGHT_MODE_OFF：这是降本项（少注入、少检索），轻量档反而更该开。
+  injectCadenceEnabled: z.boolean().default(false),
+  injectGrowthWindowPercent: z.natural().min(1).max(100).default(10),
+  injectMaxHumanTurns: z.natural().min(1).max(50).default(5),
+
   // Topic-ranked injection (2.2): when a query vector is available the whole
   // injection candidate list is re-ordered by similarity to the current
   // query instead of keeping the rule-based order.

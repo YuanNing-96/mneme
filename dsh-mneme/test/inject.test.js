@@ -6,13 +6,19 @@ import { createInjector, getInjectionSnapshot } from "../src/inject.js";
 import { createSettings } from "../src/settings.js";
 import { testConfig } from "./helpers/test-config.js";
 
-function setup(over = {}) {
+function setup(over = {}, clock = () => Date.now()) {
   const store = createStore(":memory:");
   const service = createService({ store, mirror: null, config: testConfig({}) });
   const settings = createSettings(store.db);
   const contexts = [];
   const disposers = [];
+  const handlers = new Map();
   const ctx = {
+    // 真实宿主 ctx 有 on()（assign 前身是 dispatch）；回合边界靠 agent/inbox/claimed。
+    on(event, fn) {
+      handlers.set(event, fn);
+      return () => handlers.delete(event);
+    },
     systemPrompt: {
       context(def) {
         contexts.push(def);
@@ -22,8 +28,9 @@ function setup(over = {}) {
     }
   };
   const config = { maxInjectedItems: 3, importanceThreshold: 3, ...over };
-  const injector = createInjector(ctx, service, settings, config);
-  return { store, service, contexts, injector, settings };
+  const injector = createInjector(ctx, service, settings, config, null, null, null, null, clock);
+  const fireClaim = (message, session, turn) => handlers.get("agent/inbox/claimed")?.({ message, turn, agent: { session } });
+  return { store, service, contexts, injector, settings, fireClaim };
 }
 
 test("registers memory and user-settings contexts", () => {
@@ -200,18 +207,21 @@ test("issue #637: renders within one turn are byte-identical (the snapshot-flood
   assert.ok(first.length > 0, "the hot block still carries the completed previous round");
 });
 
-test("issue #637: the reply landing is the one change per turn; the next turn starts stable", () => {
+test("issue #637: the reply landing no longer changes the block; the next turn carries the round", () => {
   const { contexts } = setup();
   const render = (events) => contexts[0].text({ agent: { session: { id: "s1", snapshotEvents: () => events } } });
   const u = (t) => ({ type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: t }] } });
   const a = (t) => ({ type: "assistant/message", data: { message: { content: [{ type: "text", text: t }] } } });
   const turnOpen = render([u("第一问")]);
+  // 「回答落地」本身就发生在回合中途（助手先说话、再跑工具），所以它也不该改块——
+  // 热块按回合首帧钉住。修复前这一拍就是第二份快照。
   const replyLanded = render([u("第一问"), a("第一答")]);
-  assert.ok(turnOpen === "", "the first turn renders no hot block (nothing completed yet)");
-  assert.ok(replyLanded.includes("第一问") && replyLanded.includes("第一答"), "the reply landing adds the round — the single snapshot of the turn");
-  // 下一轮开头：第三问此刻是 pending 被省略，块与上一轮收尾完全一致 → 宿主不再追快照。
+  assert.equal(replyLanded, turnOpen, "the reply landing must not change the block mid-turn");
+  assert.equal(turnOpen, "", "the first turn renders no hot block (nothing completed yet)");
+  // 下一轮：新回合换键，上一轮的问答这时才作为「本轮之前」的回放出现。
   const nextTurnOpen = render([u("第一问"), a("第一答"), u("第二问")]);
-  assert.equal(nextTurnOpen, replyLanded, "the block is stable across the turn boundary");
+  assert.notEqual(nextTurnOpen, turnOpen, "the next turn is the single meaningful snapshot");
+  assert.ok(nextTurnOpen.includes("第一问") && nextTurnOpen.includes("第一答"), "the completed round reaches hot memory");
 });
 
 
@@ -551,4 +561,98 @@ test("M3: 地志为空串时不占位，块首尾不留空行；choroChars 记�
   const text = contexts[0].text({});
   assert.equal(text.startsWith("[记忆库]"), true, "空串拼接不许在块首留下空行：" + JSON.stringify(text.slice(0, 8)));
   assert.equal(getInjectionSnapshot().choroChars, 0);
+});
+
+// ---- 回合内文本稳定性（#637 的「每轮一份快照」在 #801 之后失效）--------------
+//
+// 宿主契约（dsh-agent-loop 的 RuntimeContextProjection.project）：runtime-context
+// 快照只在 sections 文本变化时追加，追加即永久留在会话历史、逐次计费。所以「每次
+// 工具调用之后又追加一份」不是便宜的重算，而是整块上下文的重复计费。
+// 两个抖动源会让同一回合内每一步的文本都不同：① #801 的相对年龄是分钟粒度（本机
+// 实测相邻两份快照只隔 4.4 秒，差异只有一行 `17 分钟前` → `18 分钟前`）；② 热记忆
+// 回放「正在组装的这一轮」——助手在工具调用前先说话时这一轮会提前闭合、以半截回答
+// 回流。修法分别是冻结点时钟、按宿主 turn/start 边界剔除未结束回合。
+
+const hotClaim = (text) => ({ content: [{ type: "text", text }], source: { kind: "user" } });
+const hotSession = (id, events = []) => ({ id, events, snapshotEvents() { return events; } });
+
+test("回合内时钟冻结：跨分钟重渲染年龄串不变，宿主不再追加快照", () => {
+  let now = Date.now();
+  const { contexts, service } = setup({}, () => now);
+  service.saveWithDedupe({ type: "preference", title: "语言", content: "用户用中文交流", importance: 5 });
+  const session = hotSession("s-clock");
+  const first = contexts[0].text({ agent: { session } });
+  assert.ok(first.includes("刚刚"), "首帧年龄应为「刚刚」：" + first.slice(0, 60));
+  now += 61_000; // 跨过一次分钟边界：修复前这一帧会渲染成「1 分钟前」
+  const second = contexts[0].text({ agent: { session } });
+  assert.equal(second, first, "同一回合内年龄不许跳动，否则宿主再追加一份全价快照");
+});
+
+test("回合内时钟冻结：新回合重新采样，年龄跟着走", () => {
+  let now = Date.now();
+  const { contexts, service, fireClaim } = setup({}, () => now);
+  service.saveWithDedupe({ type: "preference", title: "语言", content: "中文", importance: 5 });
+  const session = hotSession("s-clock-next");
+  const first = contexts[0].text({ agent: { session } });
+  assert.ok(first.includes("刚刚"));
+  now += 61_000;
+  fireClaim(hotClaim("下一轮问点别的"), session, 2);
+  const second = contexts[0].text({ agent: { session } });
+  assert.notEqual(second, first, "新回合必须重新采样");
+  assert.ok(second.includes("1 分钟前"), "新回合的年龄要跟着时钟走：" + second.slice(0, 60));
+});
+
+test("回合内热块钉住首帧：助手开口后不再补回当前轮，块文本恒定", () => {
+  const { contexts } = setup();
+  const events = [
+    { type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "上一轮问题" }] } },
+    { type: "assistant/message", data: { message: { content: [{ type: "text", text: "上一轮回答" }] } } },
+    { type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "本轮问题" }] } }
+  ];
+  const session = hotSession("s-hot-latch", events);
+  const first = contexts[0].text({ agent: { session } });
+  assert.ok(first.includes("上一轮问题") && first.includes("上一轮回答"), "已完成的上一轮照旧回放");
+  assert.ok(!first.includes("本轮问题"), "当前轮 pending，不回放");
+  // 助手在工具调用前先说了半句：这一轮的「半截回答」已落日志，若重算热块就会
+  // 整块变一次（修复前的第二份快照）。钉住之后文本逐字节不变。
+  events.push({ type: "assistant/message", data: { message: { content: [{ type: "text", text: "本轮半截回答" }] } } });
+  const second = contexts[0].text({ agent: { session } });
+  assert.equal(second, first, "同一回合内热块恒定，半截回答不再回流");
+  assert.ok(!second.includes("本轮半截回答"));
+});
+
+test("回合内热块钉住首帧：新回合换键，已完成的轮次才被带进来", () => {
+  const { contexts, fireClaim } = setup();
+  const events = [
+    { type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "上一轮问题" }] } },
+    { type: "assistant/message", data: { message: { content: [{ type: "text", text: "上一轮回答" }] } } },
+    { type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "本轮问题" }] } }
+  ];
+  const session = hotSession("s-hot-next", events);
+  contexts[0].text({ agent: { session } });
+  events.push(
+    { type: "assistant/message", data: { message: { content: [{ type: "text", text: "本轮回答" }] } } },
+    { type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: "下一个问题" }] } }
+  );
+  fireClaim(hotClaim("下一个问题"), session, 2);
+  const text = contexts[0].text({ agent: { session } });
+  assert.ok(text.includes("本轮问题") && text.includes("本轮回答"), "新回合把刚结束那一轮带进热记忆");
+  assert.ok(!text.includes("下一个问题"), "新一轮的提问照旧只出现在真实 user message 里");
+});
+
+test("回合内内容变化照旧传播：时钟冻结不冻召回集（#380 判定帧同理）", () => {
+  // 只冻时间。若把整块文本闩死，注入前判定（#380）「冷缓存首帧降级、命中帧滤除」
+  // 的滤除帧会被冻住一整个回合，被标记的记忆要到下一轮才消失。
+  let now = Date.now();
+  const { contexts, service } = setup({}, () => now);
+  service.saveWithDedupe({ type: "preference", title: "语言", content: "中文", importance: 5 });
+  const session = hotSession("s-content");
+  const first = contexts[0].text({ agent: { session } });
+  assert.ok(!first.includes("新写入的结论"));
+  now += 1_000; // 同一回合、同一分钟内
+  // 用 project（非编码类）：constraint 走 codingGate，空查询下不会进注入池。
+  service.saveWithDedupe({ type: "project", title: "临时项目", content: "新写入的结论", importance: 5 });
+  const second = contexts[0].text({ agent: { session } });
+  assert.notEqual(second, first, "回合内新写入的记忆必须能在下一帧出现");
+  assert.ok(second.includes("新写入的结论"));
 });

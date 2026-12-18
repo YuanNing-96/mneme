@@ -8,6 +8,8 @@ import { injectChildEnabled } from "./config.js";
 import { safeSlice } from "./safe-slice.js";
 import { isHumanInputSource } from "./human-source.js";
 import { formatMemoryAge } from "./date-hint.js";
+import { isSubagentSession } from "./session-gate.js";
+import { isCompactionEdge } from "./continuity.js";
 
 // Issue #179：注入预览的数据底座。systemPrompt 渲染是同步回调，面板只能事后
 // 拉取，所以在这里旁路缓存「最近一帧组装」——快照就是本次渲染用过的同一份
@@ -115,13 +117,15 @@ function inboxMessageQuery(message) {
 // hot memory and the model see the same conversation. Best-effort: returns []
 // on any failure, and the hot block simply does not render.
 //
-// omitPendingRound: true（Issue #637）：prompt 组装发生的时刻，尾部 pending 轮
-// 就是「正在组装的这一轮」——它的提问已经作为真实 user message 在本条 prompt
-// 里，热记忆里再渲染一份空 `A:` 行是纯重复，且回答落地后该行会从空 `A:` 抖成
-// 正文：宿主「文本变了就追加快照」的契机会让同一轮的注入块被追加多份 runtime-
-// context，旧份永久留在会话历史（#637 报告：4 轮 → 10 份、75% 重复）。省略之后
-// 一轮内热块文本恒定、回答落地时恰好变一次——快照数降到每轮一份。直调方
-// （tests / 其他消费者）不传这个参数，保持完整配对。
+// omitPendingRound（Issue #637）：prompt 组装发生的时刻，尾部 pending 轮就是
+// 「正在组装的这一轮」——它的提问已经作为真实 user message 在本条 prompt 里，
+// 热记忆里再渲染一份空 `A:` 行是纯重复，且回答落地后该行会从空 `A:` 抖成正文：
+// 宿主「文本变了就追加快照」的契机会让同一轮的注入块被追加多份 runtime-context，
+// 旧份永久留在会话历史（#637 报告：4 轮 → 10 份、75% 重复）。省略之后一轮内热块
+// 文本恒定，回答落地时恰好变一次。**但「回答落地」在真实会话里往往发生在回合
+// 中途**——助手在工具调用前先吐一段正文，这一轮于是提前闭合、以半截回答回流，
+// 于是「每轮一份」又变成「每步一份」。注入侧的 hotBlockText 按（会话、回合、
+// 当轮查询）把热块钉在首帧，把这一拍也钉死（见那里的注释）。
 function extractRounds(ctx, maxRounds) {
   try {
     const session = ctx?.agent?.session;
@@ -263,6 +267,154 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
     const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
     const time = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
     return escapePromptVars(`[当前时间: ${date} ${WEEKDAYS[now.getDay()]} ${time}]`);
+  }
+
+  // ---- 回合身份 + 两块「轮内不变量」 --------------------------------------
+  //
+  // 宿主契约（dsh-agent-loop 的 RuntimeContextProjection.project）：runtime-context
+  // 快照只在 sections 文本变化时追加，追加即进会话历史、旧份永久保留并逐次计费。
+  // 所以「同一轮的注入块文本别变」不是省一次渲染，而是这条链路唯一的止损点。
+  // #637 曾把热记忆做到「同一轮文本恒定」，但 #801 之后有两处与「这一轮在问什么」
+  // 无关的抖动又让它失效：
+  //   1) 条目年龄是相对时间（`17 分钟前`，分钟粒度）——回合内跨一次分钟边界，块
+  //      文本就变一次。本机实测：30 轮 / 162 次工具调用产生 40 份快照，相邻两份
+  //      只隔 4.4 秒、差异只有一行 `17 分钟前` → `18 分钟前`；
+  //   2) 热记忆在助手吐出第一段正文后就把「正在组装的这一轮」补齐——助手常在工具
+  //      调用前先说话，这一轮于是提前闭合、以半截回答回流（#637 的 omitPendingRound
+  //      只挡 pending 那一帧）。
+  // 两处都按（会话、回合、当轮查询）在**首帧**取一次值，轮内逐字节复用。
+  //
+  // 为什么只钉这两处、不把整块文本闩死：#380 的注入前判定天生是「冷缓存首帧降级、
+  // 命中帧才滤除」，模型本回合新写入的记忆同理——整块闩锁会把降级帧钉死一整个
+  // 回合，被标记的记忆要到下一轮才消失。只钉时间与热块，内容性变化照旧传播。
+  //
+  // 回合号取宿主 claim payload 自带的 `turn`（inbox.claim 把「将拥有这批输入的
+  // 回合号」一并发出）；老宿主没有就给本地自增号。查询取 resolveStepQuery，于是
+  // 「连续两轮都问同一句话」不会命中上一轮的缓存。
+  const turnIds = new Map(); // sessionId -> String(turn)
+  let claimSeq = 0;
+  const TURN_ID_MAX = 64;
+  const TURN_KEY_MAX = 64;
+  const turnClocks = new Map(); // `${sessionId}\0${turn}\0${query}` -> 首帧 nowMs
+  const hotLatch = new Map(); // 同一把键 -> 首帧热记忆块文本
+
+  function turnKeyOf(ctx, query) {
+    let sessionId = null;
+    try {
+      const id = ctx?.agent?.session?.id;
+      if (typeof id === "string" && id) sessionId = id;
+    } catch { return null; }
+    if (!sessionId) return null;
+    return `${sessionId}\u0000${turnIds.get(sessionId) ?? "0"}\u0000${query}`;
+  }
+
+  function rememberTurnEntry(map, key, value) {
+    map.delete(key); // 重新插入 = 移到队尾，活跃会话不被逐出
+    map.set(key, value);
+    if (map.size > TURN_KEY_MAX) map.delete(map.keys().next().value);
+  }
+
+  // 相对年龄的时钟：同一回合的后续求值（每步都会经 refreshContext 再算一次）复用
+  // 首帧时刻，跨分钟边界不再改文本；新回合 / 新查询（下一步插话）就重采。
+  function turnNowMs(ctx, query) {
+    const key = turnKeyOf(ctx, query);
+    if (!key) return clock();
+    const hit = turnClocks.get(key);
+    if (hit !== undefined) return hit;
+    const nowMs = clock();
+    rememberTurnEntry(turnClocks, key, nowMs);
+    return nowMs;
+  }
+
+  // 热记忆块同样钉在首帧：首帧发生在助手开口之前，天然只含「本轮之前」的轮次；
+  // 后面助手开口把当前轮补齐时，直接返回首帧，宿主比较相等 → 不再追加。
+  // 空串也缓存：本回合首帧没有可回放的轮次，后续帧同样不该冒出来。
+  function hotBlockText(ctx, query) {
+    if (config.hotMemoryEnabled === false) return "";
+    const key = turnKeyOf(ctx, query);
+    if (!key) return renderHotContext(ctx);
+    const hit = hotLatch.get(key);
+    if (hit !== undefined) return hit;
+    const text = renderHotContext(ctx);
+    rememberTurnEntry(hotLatch, key, text);
+    return text;
+  }
+
+  // ---- 注入节奏（injectCadence*）：见 config.js 的注释 ----------------------
+  //
+  // 宿主的 RuntimeContextProjection 只在 sections 文本变化时追加一份快照。因此
+  // 「降低注入频率」= 「让块文本只在触发点变化」：命中触发点就重算（宿主追加
+  // 一份新快照），没命中就原样返回上一帧（宿主 deepEqual → 不追加）。旧快照仍
+  // 留在会话历史里，模型照样看得见记忆，只是不再逐帧刷新；不刷新的帧还省掉了
+  // 一次召回检索与查询嵌入。
+  //
+  // 四个触发点（config.js 有完整口径）：
+  //   ① 相对上次注入的窗口增长 ≥ injectGrowthWindowPercent%（默认 10%）
+  //   ② 距上次注入累计 injectMaxHumanTurns 个人类回合（默认 5）
+  //   ③ 宿主完成一次上下文压缩（与 continuity.js 同一判据）
+  //   ④ 切换会话（含切回旧会话；子代理会话不参与，见下）
+  //
+  // 子代理为什么不算切换：主会话在等工具结果时，子代理会在同一进程里交替组装，
+  // 若把「会话 id 变了」一律当切换，一次子代理运行就会让主会话每步都重新注入。
+  // 判据复用 session-gate.js 的 isSubagentSession（只看 origin / delegationDepth）。
+  const cadenceState = new Map(); // sessionId -> { text, tokenAnchor, humanAnchor, compactionSeq }
+  const CADENCE_STATE_MAX = 64;
+  // assemble 瀑布等到查询向量后会用同一份渲染体重算（#683）。那次重算必须能
+  // 覆盖本帧刚缓存的文本，否则向量永远进不了注入块。识别「同一帧」用上下文
+  // 对象本身（WeakSet）：assemble 与瀑布拿到的是同一个 context 对象，而下一步的
+  // refreshContext 会传一个新对象——时间窗做不到这个区分（步与步可能只隔几秒）。
+  const cadenceFrameCtx = new WeakSet();
+  let cadenceLastSession = null; // 只记主会话：子代理不参与切换判据
+  let cadenceWindowWarned = false;
+
+  function cadenceSessionId(ctx) {
+    try {
+      const id = ctx?.agent?.session?.id;
+      return typeof id === "string" && id ? id : null;
+    } catch { return null; }
+  }
+
+  function cadenceIsSubagent(ctx) {
+    try { return isSubagentSession(ctx?.agent?.session); } catch { return false; }
+  }
+
+  // 节奏判据一次读全：prompt 大小（上一条 assistant 的 usage）、窗口、
+  // 人类回合累计数、最近一次成功压缩的 seq。
+  function cadenceSignals(ctx) {
+    let session = null;
+    try { session = ctx?.agent?.session; } catch { return null; }
+    const events = session?.snapshotEvents?.() ?? session?.events;
+    if (!Array.isArray(events) || events.length === 0) return null;
+    // 上下文已用量：prompt 大小 = 非缓存输入 + 缓存命中输入。DSH 的
+    // assistant/message 事件带 data.usage（inputTokens / cacheReadTokens）——
+    // 这是唯一能回答「这次请求实际多大」的读数，不靠估算字符数。
+    let promptTokens = null;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const usage = events[i]?.data?.usage;
+      if (!Number.isFinite(usage?.inputTokens)) continue;
+      const cached = Number.isFinite(usage.cacheReadTokens) ? usage.cacheReadTokens : 0;
+      promptTokens = usage.inputTokens + cached;
+      break;
+    }
+    // 窗口大小：宿主在每个请求前落 request/context，模型配置里的 contextWindow
+    // 就在那里（插件不自己维护第二份模型表）。
+    let contextWindow = null;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i]?.type !== "request/context") continue;
+      const window = events[i]?.data?.contextWindow;
+      if (Number.isFinite(window) && window > 0) { contextWindow = window; break; }
+    }
+    let humanTurns = 0;
+    for (const event of events) {
+      if (event?.type === "user/message" && isHumanInputSource(event?.data?.source)) humanTurns++;
+    }
+    let compactionSeq = null;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (!isCompactionEdge(events[i])) continue;
+      compactionSeq = events[i]?.seq ?? null;
+      break;
+    }
+    return { promptTokens, contextWindow, humanTurns, compactionSeq };
   }
 
   // Hot memory (v0.5.0 1.3): the latest rounds of THIS session, rebuilt from
@@ -420,15 +572,26 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
   // 那条消息压根没落盘（认领后整轮被取消），票据已是过期证据。
   const PENDING_QUERY_TTL_MS = 60000;
   const pendingQueries = new Map(); // sessionId -> { text, at }
+
   const offClaimed = typeof ctx?.on === "function"
     ? ctx.on("agent/inbox/claimed", (payload) => {
       try {
         const message = payload?.message;
-        const text = inboxMessageQuery(message);
-        if (!text) return;
         const session = payload?.agent?.session;
         const sessionId = session?.id;
         if (typeof sessionId !== "string" || !sessionId) return;
+        // 回合号随 claim 前进 = 两个轮内闩锁（turnClocks / hotLatch）换键。同一批
+        // 输入可能连发多条 claimed，它们共享同一个 `turn`，不会把一回合劈成两半。
+        // 这一行刻意放在「有没有人类文本」之前：调度/中继回合同样会换键，否则连续
+        // 两个无文本回合会共用同一把键、把上一回合的块原样复用。
+        const claimedTurn = payload?.turn;
+        turnIds.delete(sessionId); // 重新插入 = 移到队尾，活跃会话不被逐出
+        turnIds.set(sessionId, claimedTurn === undefined ? `local:${++claimSeq}` : String(claimedTurn));
+        if (turnIds.size > TURN_ID_MAX) {
+          turnIds.delete(turnIds.keys().next().value);
+        }
+        const text = inboxMessageQuery(message);
+        if (!text) return;
         // #539 无痕闸门必须挡在这里，不能只挡渲染侧：claim 在 pre-step 里同步触发，
         // 早于 assemble；这条路径既写票据（票据会变成注入查询文本）又预取向量
         // （embedQuery 直接 POST 外部 /embeddings），闸门命中时两者都是该会话数据的
@@ -602,7 +765,11 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
   const memoryContext = {
     name: "memory",
     order: 90,
-    text: (ctx) => {
+    // 第二个参数是插件内部的「同帧重算」标记，不是宿主契约（宿主只传 ctx）：
+    // assemble 瀑布在等到查询向量后要用同一份渲染体重算这一块（#683）。它只在
+    // 本帧刚刷新过节奏时才生效（同一个 context 对象，见 cadenceFrameCtx），
+    // 不会让节流失效。
+    text: (ctx, { fresh = false } = {}) => {
         if (sessionGate?.isOff(sessionOf(ctx))) return "";
         // Bug4: pass the latest user query so injection prefers semantically
         // relevant memories; liveStepQuery is best-effort (empty → legacy).
@@ -612,6 +779,50 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         // user/message，而注入在这之前求值，只看事件流会拿到上一轮的输入。
         const stepQuery = resolveStepQuery(ctx);
         const query = stepQuery.text;
+
+        // 注入节奏：命中触发点才重算，否则原样返回上一帧（宿主比较相等 → 不追加）。
+        const cadenceId = config.injectCadenceEnabled === true ? cadenceSessionId(ctx) : null;
+        let cadenceSignalsNow = null;
+        if (cadenceId) {
+          cadenceSignalsNow = cadenceSignals(ctx);
+          const prev = cadenceState.get(cadenceId);
+          const isSub = cadenceIsSubagent(ctx);
+          // 同一帧的重算（瀑布等到向量后）：同一个 context 对象才算，下一步不算。
+          const withinFrame = fresh === true && cadenceFrameCtx.has(ctx);
+          let refresh = false;
+          if (cadenceSignalsNow === null) {
+            // 读不到事件流（老宿主 / 会话内部不可用）就退回每帧重算：宁可多注入
+            // 一次，也不在拿不到判据时把记忆块冻死。
+            refresh = true;
+          } else if (!prev || withinFrame) {
+            refresh = true;
+          } else if (!isSub && cadenceLastSession !== null && cadenceLastSession !== cadenceId) {
+            refresh = true; // ④ 切换会话（含切回旧会话）
+          } else if (cadenceSignalsNow.compactionSeq !== null &&
+            cadenceSignalsNow.compactionSeq !== prev.compactionSeq) {
+            refresh = true; // ③ 刚完成一次上下文压缩
+          } else if (cadenceSignalsNow.humanTurns - prev.humanAnchor >= (config.injectMaxHumanTurns ?? 5)) {
+            refresh = true; // ② 距上次注入累计 N 个人类回合
+          } else if (cadenceSignalsNow.contextWindow && cadenceSignalsNow.promptTokens !== null &&
+            prev.tokenAnchor !== null) {
+            // ① 上下文用量相对上次注入增长达到窗口的 N%
+            const threshold = cadenceSignalsNow.contextWindow * (config.injectGrowthWindowPercent ?? 10) / 100;
+            if (cadenceSignalsNow.promptTokens - prev.tokenAnchor >= threshold) refresh = true;
+          }
+          if (!refresh && prev) {
+            // 不刷新的帧：顺手补记「注入后基线」（tokenAnchor 留空是为了下一帧才
+            // 采样，避免把注入块自身的体积算成增长），然后原样返回上一帧。
+            if (prev.tokenAnchor === null && cadenceSignalsNow.promptTokens !== null) {
+              prev.tokenAnchor = cadenceSignalsNow.promptTokens;
+            }
+            if (!cadenceSignalsNow.contextWindow && !cadenceWindowWarned) {
+              cadenceWindowWarned = true;
+              ctx.logger?.warn?.("[dsh-mneme] 注入节奏：会话里没有 request/context.contextWindow，增长触发不可用（回合 / 压缩 / 切换触发照常）");
+            }
+            return prev.text;
+          }
+        }
+
         if (query) prefetchQueryVector(query);
         const queryVector = queryVectorCache.get(query);
         // v0.8.0 A3：scope 随请求解析（解析器恒返回对象，身份取不到时两维为
@@ -650,9 +861,12 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         // sees the short-term rounds first, then the cross-session recall —
         // the documented injection order 1→2. Folding it here (instead of a
         // separate context) keeps the prompt assembly stable at two blocks.
-        const hotText = renderHotContext(ctx);
+        // 热记忆只回放「本轮之前」的轮次：正在组装的这一轮已经在 prompt 里，
+        // 回放它既重复计费，又会在助手吐出第一段正文时让整块文本抖动一次。
+        const hotText = hotBlockText(ctx, query);
         // #801：整块只采一次时钟，注入行与时间前缀共用这一个 nowMs。
-        const nowMs = clock();
+        // 回合一内冻结（见 turnNowMs）：相对年龄跨分钟边界不再改文本。
+        const nowMs = turnNowMs(ctx, query);
         const body = render(candidates, pinnedStats, nowMs);
         // #333（issue #34 恢复）：时间前缀只在会话首轮出现（per-session 闩锁），
         // 排在整个记忆块的最前——模型先知道「今天几号」，再看热上下文与长期记忆。
@@ -700,6 +914,23 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
           })),
           totalChars: finalBody.length
         };
+        if (cadenceId) {
+          // 记录本帧文本与新的基线：tokenAnchor 留到下一帧采样（注入块自身的
+          // 体积是这次刷新的结果，不该计入下一次「增长」）。
+          const previous = cadenceState.get(cadenceId);
+          cadenceState.delete(cadenceId); // 重新插入 = 移到队尾
+          cadenceState.set(cadenceId, {
+            text: finalBody,
+            tokenAnchor: null,
+            humanAnchor: cadenceSignalsNow?.humanTurns ?? previous?.humanAnchor ?? 0,
+            compactionSeq: cadenceSignalsNow?.compactionSeq ?? previous?.compactionSeq ?? null
+          });
+          if (cadenceState.size > CADENCE_STATE_MAX) {
+            cadenceState.delete(cadenceState.keys().next().value);
+          }
+          if (!cadenceIsSubagent(ctx)) cadenceLastSession = cadenceId;
+          if (!fresh && ctx && typeof ctx === "object") cadenceFrameCtx.add(ctx);
+        }
         return finalBody;
       }
     };
@@ -759,7 +990,9 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
           // 重算是安全的：同一步本来就会被求值两次（assemble + refreshContext），
           // recordInjection 对同一查询是覆盖而不是追加（见其 last.query 分支），
           // 嵌入那一趟也已由 inflight 去重，不会多打一次网络。
-          if (list && at >= 0) list[at] = { ...list[at], text: memoryContext.text(promptCtx) };
+          // fresh：本帧刚刷新过节奏时用同一份渲染体重算（覆盖本帧缓存的文本），
+          // 让等到向量的那份结果进注入块（#683）；节流失效时它拿到的仍是上一帧。
+          if (list && at >= 0) list[at] = { ...list[at], text: memoryContext.text(promptCtx, { fresh: true }) };
         }
       } catch { /* 等待是尽力而为：装配绝不能因为这份优化失败 */ }
       return next();
@@ -782,6 +1015,11 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
     // （面板开关、宿主热重载）会留下一个继续写 Map 的孤儿监听。
     offClaimed?.();
     pendingQueries.clear();
+    turnIds.clear();
+    turnClocks.clear();
+    hotLatch.clear();
+    cadenceState.clear();
+    cadenceLastSession = null;
     inflightPrefetches.clear();
     prefetchFailedAt.clear();
     queryVectorCache.clear();

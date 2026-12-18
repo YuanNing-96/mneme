@@ -64,7 +64,7 @@ const MAX_TRACKED_EDGES = 50;
  *   `append("compaction/end", { ...lifecycle, error: errorChain(error) })`），
  *   所以只有**不带 error** 的那条才算落地。
  */
-function isCompactionEdge(event) {
+export function isCompactionEdge(event) {
   const type = event?.type;
   if (type === "compaction/summary" || type === "compaction/prune") return true;
   if (type !== "compaction/end") return false;

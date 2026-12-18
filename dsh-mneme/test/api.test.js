@@ -892,7 +892,10 @@ test("GET /api/dsh-mneme/features returns empty overrides and effective config d
   // BOOLEANS 表，不需要 NESTED_FLAG_PATHS 条目）= +1，故 142 + 1 = 143。
   // #786 新增 prefetchWaitMs（装配等向量预取的上限；int 键走 INT_RANGES 表）
   // = +1，故 143 + 1 = 144。
-  assert.equal(Object.keys(data.effective).length, 144);
+  // 注入节奏（inject cadence）新增三个键：injectCadenceEnabled（顶层布尔键，走
+  // BOOLEANS 表）+ injectGrowthWindowPercent / injectMaxHumanTurns（两个都走
+  // INT_RANGES 表）= +3，故 144 + 3 = 147。
+  assert.equal(Object.keys(data.effective).length, 147);
   // #718 判官路由默认值单独钉：默认空串 = 回落 agentDefaultModel（entity
   // 同款成对语义，计数锁钉不住空串缺省被翻转）。
   assert.equal(data.effective.preInjectGateProvider, "");

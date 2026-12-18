@@ -1,5 +1,44 @@
 // #539 逐会话无痕闸门：总开关关闭时保留既有行为；每个消费点读取同一份配置，
 // 因此配置对象更新后，下一次操作即按新值判定。
+
+const readField = (target, key) => {
+  try {
+    return target?.[key];
+  } catch {
+    return undefined;
+  }
+};
+
+const headerOfSession = (session) => {
+  const header = readField(session, "header");
+  if (header && typeof header === "object") return header;
+  try {
+    const requestHeader = readField(session, "requestHeader");
+    const request = typeof requestHeader === "function" ? requestHeader.call(session) : null;
+    const fallback = readField(request, "config");
+    return fallback && typeof fallback === "object" ? fallback : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * 子会话判据：**只看宿主自己的委派标记**（`origin === "subagent"` 或
+ * `delegationDepth > 0`）。`parentSession` 不算——`sessions.fork()` 造出来的主会话
+ * 分支同样带它（详见 createSessionGate 里那段实测注释）。
+ *
+ * 导出是给 `inject.js` 的注入节奏用的：切换会话要触发一次注入，但子代理会话与主
+ * 会话交替组装不该被当成「用户切了窗口」，否则一次子代理运行就会让主会话每步都
+ * 重新注入。判据必须只有一份，这里导出的就是 createSessionGate 内部用的同一份。
+ */
+export function isSubagentSession(session) {
+  const header = headerOfSession(session);
+  const origin = readField(header, "origin") ?? readField(session, "origin");
+  if (origin === "subagent") return true;
+  const depth = readField(header, "delegationDepth") ?? readField(session, "delegationDepth");
+  return Number(depth) > 0;
+}
+
 export function createSessionGate(config) {
   // 已观察到的子会话 id。作用只有一个：日志扫描只拿得到一个 id 与一段**可能解析
   // 不出 header** 的帧，那时没有活会话对象可问。上限与会话日志扫描的批次无关，
@@ -10,26 +49,8 @@ export function createSessionGate(config) {
   const MAX_TRACKED_SESSIONS = 512;
   const childSessions = new Set();
 
-  const read = (target, key) => {
-    try {
-      return target?.[key];
-    } catch {
-      return undefined;
-    }
-  };
-
-  const headerOf = (session) => {
-    const header = read(session, "header");
-    if (header && typeof header === "object") return header;
-    try {
-      const requestHeader = read(session, "requestHeader");
-      const request = typeof requestHeader === "function" ? requestHeader.call(session) : null;
-      const fallback = read(request, "config");
-      return fallback && typeof fallback === "object" ? fallback : null;
-    } catch {
-      return null;
-    }
-  };
+  const read = readField;
+  const headerOf = headerOfSession;
 
   /**
    * 子会话判据：**只看宿主自己的委派标记**。
@@ -46,13 +67,7 @@ export function createSessionGate(config) {
    * `parentSessionId` 是 #539 描述的兼容别名，641 个真实头里一次都没出现过；
    * 这里同样不读——留着它当判据只会把同一个误判换个键名再犯一次。
    */
-  const isChild = (session) => {
-    const header = headerOf(session);
-    const origin = read(header, "origin") ?? read(session, "origin");
-    if (origin === "subagent") return true;
-    const depth = read(header, "delegationDepth") ?? read(session, "delegationDepth");
-    return Number(depth) > 0;
-  };
+  const isChild = (session) => isSubagentSession(session);
 
   const idOf = (sessionOrId) => {
     if (typeof sessionOrId === "string") return sessionOrId || null;

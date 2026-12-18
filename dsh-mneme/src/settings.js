@@ -139,6 +139,8 @@ const FEATURE_FLAG_BOOLEANS = [
   "autoInject",
   "autoSummarize",
   "hotMemoryEnabled",
+  // 注入节奏总开关（opt-in，默认关）：关 = 每帧重算的既有行为。
+  "injectCadenceEnabled",
   // Issue #34（v0.7.2 引入；v0.7.11 误删后随 #333 恢复）：对话开始注入当前时间。
   // 顶层扁平键，随白名单回面板（FEATURE_GROUPS 的 group.core）。
   "injectTimePrefix",
@@ -355,6 +357,10 @@ const FEATURE_FLAG_INT_RANGES = {
   // z.natural().min(0).max(20) 与此成对）。此前不在白名单——报告者想开只能写
   // 宿主 patch 文件（cordis.patch.yml），面板上根本看不见这个键的存在。
   injectRotationTurns: [0, 20],
+  // 注入节奏的两个门槛（injectCadenceEnabled 打开后才生效）：
+  // 窗口占比（1–100%）与人类回合数（1–50）。
+  injectGrowthWindowPercent: [1, 100],
+  injectMaxHumanTurns: [1, 50],
   dreamMaxTokens: [256, 131072],
   // Issue #127：autoSummarize 节流三键（0 = 零行为变化，等同现状）。
   summarizeMinIntervalMinutes: [0, 10080],

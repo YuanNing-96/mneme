@@ -187,6 +187,9 @@
 | `hotMemoryEnabled` | `true` | 会话近期对话渲染在长期记忆块之前 | 热记忆只回放**已完成的轮次**：正在组装的这一轮不渲染（提问本来就在 prompt 里，重复渲染 + 回答落地后的文本抖动会让宿主一轮追多份注入快照，#637） |
 | `hotMemoryRounds` | `5` | 热记忆覆盖最近几轮对话（≤50） | — |
 | `hotMemoryMaxTokens` | `2000` | 热记忆块 token 上限（200–32000） | — |
+| `injectCadenceEnabled` | `false` | 注入节奏总闸：只在四个时点重新渲染并追加一份快照，其余帧返回上一帧文本 | opt-in（关 = 每帧重算的既有行为）；四个时点是窗口增长、人类回合数、上下文压缩、会话切换；不刷新帧同时省掉检索与查询嵌入 |
+| `injectGrowthWindowPercent` | `10` | 节奏开关打开后：距上次注入的 prompt 增长达到**窗口**的 N%（1–100）时注入一次 | prompt 大小取 `inputTokens + cacheReadTokens`，窗口取宿主 `request/context.contextWindow`；1M 窗口下默认 10% = 100K |
+| `injectMaxHumanTurns` | `5` | 节奏开关打开后：距上次注入累计 N 个人类回合（1–50）时注入一次 | 一条人类消息算一个回合起点；与增长触发互相独立，先到先触发 |
 | `escapePromptVariables` | `true` | 注入内容连续花括号转义（#162） | 关 = 原样透传（DSH interpolate 可能 throw） |
 | `injectTimePrefix` | `false` | 对话开始注入一次当前时间（#34，v0.7.11 误删后随 #333 恢复） | opt-in；格式与键名与 v0.7.2 一致，存量 feature_flags 恢复即生效 |
 | `personaEnabled` | `false` | 人格段：用户自写的一小段常驻注入文本 | opt-in；只是轻量常驻文本、不引入重型后台路径，故不进 `LIGHT_MODE_OFF` |
