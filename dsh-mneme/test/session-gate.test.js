@@ -16,6 +16,8 @@ test("session gate defaults off and gates subagents by the host's delegation mar
   assert.equal(defaults.sessionGateEnabled, false);
   assert.equal(defaults.sessionGateSubagents, true);
   assert.deepEqual(defaults.sessionGateSessions, []);
+  assert.equal(defaults.workspaceGateEnabled, false);
+  assert.deepEqual(defaults.workspaceGateProjects, []);
 
   const gate = createSessionGate({ sessionGateEnabled: true, sessionGateSubagents: true });
   const sessions = [
@@ -32,6 +34,36 @@ test("session gate defaults off and gates subagents by the host's delegation mar
   assert.equal(gate.isOff(firstEvent), true, "header match works before any session/event was observed");
   gate.observe(firstEvent);
   assert.equal(gate.isOff("first-event"), true, "observed child ids remain recognizable in log scans");
+});
+
+// 2026-12-19 工作区门控只做黑名单：命中名单目录及其子目录的会话整个不激活，
+// 但拿不到 cwd 时不能把普通会话一起关掉（fail-open）。它独立于 #539 的总开关，
+// 和 sessionGateSessions 的手动 id 名单互不替代。
+test("workspace gate matches the session start cwd as a directory prefix", () => {
+  const cfg = {
+    sessionGateEnabled: false,
+    workspaceGateEnabled: true,
+    workspaceGateProjects: ["/work/secret"]
+  };
+  const gate = createSessionGate(cfg);
+  const inWorkspace = (cwd) => ({ id: `s:${cwd}`, header: { cwd } });
+
+  assert.equal(gate.isEnabled(), true, "a non-empty workspace gate counts as an active gate");
+  assert.equal(gate.isWorkspaceOff(inWorkspace("/work/secret")), true);
+  assert.equal(gate.isWorkspaceOff(inWorkspace("/work/secret/subdir")), true);
+  assert.equal(gate.isWorkspaceOff(inWorkspace("/work/secret-two")), false, "a sibling with a shared prefix is not inside");
+  assert.equal(gate.isWorkspaceOff(inWorkspace("/work/public")), false);
+  assert.equal(gate.isWorkspaceOff({ id: "no-cwd", header: {} }), false, "a blacklist fails open when cwd is unreadable");
+  assert.equal(gate.isOff(inWorkspace("/work/secret/subdir")), true, "isOff includes the workspace gate");
+  assert.equal(gate.isOff("bare-session-id"), false, "a bare id has no cwd to match");
+
+  cfg.workspaceGateEnabled = false;
+  assert.equal(gate.isWorkspaceOff(inWorkspace("/work/secret")), false, "the workspace master is live");
+  assert.equal(gate.isEnabled(), false);
+  cfg.workspaceGateEnabled = true;
+  cfg.workspaceGateProjects = [];
+  assert.equal(gate.isEnabled(), false, "an empty deny list is inert");
+  assert.equal(gate.isOff(inWorkspace("/work/secret")), false);
 });
 
 // 形状锁：`parentSession` 是「有父会话」，不是「是子代理」。dsh-session 的
@@ -106,7 +138,11 @@ test("tracked child ids stay bounded and eviction only costs the log-scan fallba
   assert.equal(gate.isOff("child-599"), true, "re-observing the same id stays stable");
 });
 
-function injectionSetup() {
+function injectionSetup(gateConfig = {
+  sessionGateEnabled: true,
+  sessionGateSubagents: true,
+  sessionGateSessions: ["private"]
+}) {
   const store = createStore(":memory:");
   const service = createService({ store, mirror: null, config: testConfig({}) });
   const settings = createSettings(store.db);
@@ -121,11 +157,7 @@ function injectionSetup() {
       section(definition) { sections.push(definition); return () => {}; }
     }
   };
-  const gate = createSessionGate({
-    sessionGateEnabled: true,
-    sessionGateSubagents: true,
-    sessionGateSessions: ["private"]
-  });
+  const gate = createSessionGate(gateConfig);
   createInjector(ctx, service, settings, { injectGuidanceEnabled: true }, null, gate);
   return { store, contexts, sections, gate };
 }
@@ -151,6 +183,27 @@ test("all system-prompt surfaces are empty for incognito and remain available to
   assert.equal(guide.text(captainContext), MEMORY_GUIDE_SECTION);
   gate.observe(childContext.agent.session);
   assert.equal(gate.isOff("worker"), true);
+});
+
+test("workspace blacklist blanks every prompt surface for sessions opened in that directory", () => {
+  const { contexts, sections } = injectionSetup({
+    sessionGateEnabled: false,
+    workspaceGateEnabled: true,
+    workspaceGateProjects: ["/work/secret"]
+  });
+  const memory = contexts.find((item) => item.name === "memory");
+  const userSettings = contexts.find((item) => item.name === "user-settings");
+  const guide = sections.find((item) => item.name === "memory-guide");
+  const excluded = { agent: { session: { id: "secret", header: { cwd: "/work/secret/sub" } } } };
+  const normal = { agent: { session: { id: "normal", header: { cwd: "/work/public" } } } };
+
+  assert.equal(memory.text(excluded), "");
+  assert.equal(userSettings.text(excluded), "");
+  assert.equal(guide.text(excluded), "");
+
+  assert.match(memory.text(normal), /\[记忆库\]/);
+  assert.match(userSettings.text(normal), /用户画像正文/);
+  assert.equal(guide.text(normal), MEMORY_GUIDE_SECTION);
 });
 
 // 热记忆是按**会话原始事件日志**重建的，与注入块的文本闸门不是同一条路。

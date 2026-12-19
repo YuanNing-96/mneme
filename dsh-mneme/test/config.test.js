@@ -11,6 +11,12 @@ test("session incognito is opt-in, with a default-on subordinate selector", () =
   assert.equal(cfg.sessionGateSubagents, true);
   assert.deepEqual(cfg.sessionGateSessions, []);
   assert.deepEqual(Config({ sessionGateSessions: ["s1", "s2"] }).sessionGateSessions, ["s1", "s2"]);
+  assert.equal(cfg.workspaceGateEnabled, false);
+  assert.deepEqual(cfg.workspaceGateProjects, []);
+  assert.deepEqual(
+    Config({ workspaceGateProjects: ["/work/secret", "/work/other"] }).workspaceGateProjects,
+    ["/work/secret", "/work/other"]
+  );
 });
 
 // ---------------------------------------------------------------- rerank opt-in (item ⑥)

@@ -1524,6 +1524,10 @@ window.__ModuleLoader__.load({
         "memory.status.capacity.check.archivedRows": "归档条数过线",
         "memory.status.capacity.check.archivedRatio": "归档占比过线",
         "memory.status.capacity.foot": "三道预警线（体积 / 归档条数 / 归档占比）都可在设置里调；超限先跑维护卡的无损回收，真删由人确认",
+        "memory.status.workspaceGate.title": "工作区黑名单提示",
+        "memory.status.workspaceGate.body": "名单目录里已有 {n} 个旧会话。加入黑名单后这些会话不再使用记忆库；但它们此前写入共享库的旧记忆不会自动删除，其他工作区的会话仍可能读到。",
+        "memory.status.workspaceGate.sessions": "{n} 个会话",
+        "memory.status.workspaceGate.foot": "旧记忆未删除、也未隔离；需要按工作区隐藏旧记忆时再另建功能。",
         "memory.status.sec.overview": "库内一览",
         "memory.status.sec.engine": "后台运转",
         "memory.status.sec.maintenance": "维护",
@@ -2759,6 +2763,10 @@ window.__ModuleLoader__.load({
         "memory.status.capacity.check.archivedRows": "Archived count over threshold",
         "memory.status.capacity.check.archivedRatio": "Archive share over threshold",
         "memory.status.capacity.foot": "The three thresholds (size / archived count / archive share) are adjustable in settings; when tripped, start with lossless reclaim in the maintenance card — real deletion stays human-confirmed",
+        "memory.status.workspaceGate.title": "Workspace blacklist notice",
+        "memory.status.workspaceGate.body": "The listed directories already contain {n} old sessions. Those sessions no longer use memory, but memories they previously wrote to the shared store are not deleted automatically and may still be read by other workspaces.",
+        "memory.status.workspaceGate.sessions": "{n} sessions",
+        "memory.status.workspaceGate.foot": "Old memories are neither deleted nor isolated; hiding them per workspace would need a separate feature.",
         "memory.status.sec.overview": "Library",
         "memory.status.sec.engine": "Background activity",
         "memory.status.sec.maintenance": "Maintenance",
@@ -7386,6 +7394,34 @@ window.__ModuleLoader__.load({
       });
     }
 
+    // 2026-12-19 工作区黑名单提示：名单目录在此前已有会话记录时出现。加入黑名单
+    // 不会删除旧记忆，也不会把它们从其他工作区藏起来，所以提示必须放在状态页
+    // 顶部（不塞进默认折叠的「明细」里），否则最容易漏掉的就是这一句。
+    function WorkspaceGateNotice({ t }) {
+      const [info, setInfo] = useState(null);
+      useEffect(() => {
+        let cancelled = false;
+        apiFetch("/api/dsh-mneme/health")
+          .then((res) => { if (!res.ok) throw new Error("http"); return res.json(); })
+          .then((j) => { if (!cancelled) setInfo((j && j.workspaceGate) || null); })
+          .catch(() => { if (!cancelled) setInfo(null); });
+        return () => { cancelled = true; };
+      }, []);
+      const projects = info && Array.isArray(info.projects) ? info.projects : [];
+      if (!info || !projects.length) return null;
+      const rows = projects.map((row) => h("div", { className: "mneme-statrow", key: String(row.path) },
+        h("span", null, String(row.path)),
+        h("span", { className: "mneme-statrowval" },
+          t("memory.status.workspaceGate.sessions").replace("{n}", String(row.sessions ?? 0)))));
+      return h("div", { className: "mneme-maintwarn", role: "status" },
+        h("div", { className: "mneme-maintwarnhead" }, t("memory.status.workspaceGate.title")),
+        h("div", { className: "mneme-statuscap" },
+          t("memory.status.workspaceGate.body").replace("{n}", String(info.sessions ?? 0))),
+        h("div", { className: "mneme-statrows" }, rows),
+        h("div", { className: "mneme-statuscap" }, t("memory.status.workspaceGate.foot"))
+      );
+    }
+
     // --- 配置键覆盖面（issue #386 第 7 条）---
     // 面板能改的键（settings.js 白名单）与 schema 里真有的键是两张表，从没被摆在一起
     // 对过。这条卡把它们交/差出来，回答一个具体问题：**「我在配置文件里看到的这个键，
@@ -9115,6 +9151,7 @@ window.__ModuleLoader__.load({
       // 展开才是「我要看后台细节」的明确信号，首屏只承担 Token 三屏的开销。
       const [legacyOpen, setLegacyOpen] = useState(false);
       return h("div", { className: "mneme-status" },
+        h(WorkspaceGateNotice, { t }),
         h(TokenFlowSection, { t }),
         h("details", {
           className: "mneme-legacy",
@@ -16152,7 +16189,4 @@ window.__ModuleLoader__.load({
     return module.exports;
   }
 });
-
-
-
 

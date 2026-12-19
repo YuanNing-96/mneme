@@ -11,6 +11,8 @@ import { createWriteAdmission } from "./write-admission.js";
 // #164 A2：写入边界的密钥 / PII 判据，注入给上面的写入准入。
 import { createSensitiveScan } from "./sensitive-scan.js";
 import { createTools } from "./tools.js";
+import { createToolVisibility } from "./tool-visibility.js";
+import { createWorkspaceGateNotice } from "./workspace-gate-notice.js";
 import { createInjector } from "./inject.js";
 import { createPreInjectGate } from "./pre-inject-gate.js";
 import { createContinuityRescue } from "./continuity.js";
@@ -303,6 +305,17 @@ export const apply = (ctx, config) => {
     );
   }
   const sessionGate = createSessionGate(cfg);
+  const workspaceGateNotice = createWorkspaceGateNotice({ config: cfg, logger: ctx.logger });
+  try {
+    ctx.inject?.(["sessionPersistence"], (persistenceCtx) => {
+      void workspaceGateNotice.refresh(persistenceCtx.sessionPersistence).catch((error) => {
+        ctx.logger?.warn?.(`[dsh-mneme] workspace gate notice check failed: ${String(error)}`);
+      });
+    });
+  } catch (error) {
+    // 可选宿主服务：没有 sessionPersistence 时不显示旧会话提示，不影响门控本身。
+    ctx.logger?.warn?.(`[dsh-mneme] workspace gate notice unavailable: ${String(error)}`);
+  }
 
   // 失败表的启动期清理也放在装配之后（此前它在 createStore 之后、装配之前，写死
   // 90 天）。保留期现在是显式配置键 reflectionFailureRetentionDays；等它进面板
@@ -758,7 +771,8 @@ export const apply = (ctx, config) => {
   ctx.inject(["tools"], (toolsCtx) => {
     // choro（M1）：只读查询对象，chorographyEnabled 关着时工具压根不注册（闸在
     // createTools 的 hiddenTools，与 organizeEnabled 同款反向语义）。
-    disposers.push(createTools(toolsCtx, service, cfg, embedder, sessionGate, createChoroQueries({ store }), kb));
+    const tools = createTools(toolsCtx, service, cfg, embedder, sessionGate, createChoroQueries({ store }), kb);
+    disposers.push(createToolVisibility(ctx, sessionGate, tools.map((tool) => tool.name)));
   });
 
   // chorography M3：/choro 只读回执。与 /mo-run 同形（ctx.commands.register），
@@ -856,7 +870,7 @@ export const apply = (ctx, config) => {
       add: () => { throw new Error("commands unavailable"); },
       remove: () => false,
       list: () => []
-    }, embedder, { ...semantic, vectorIndex, reranker }, cfg.apiToken, { ...cfg, memoryDir }, maintenance, extractProfileDraft, choro, profileFacts, kb, diary, backfill, profileDigest);
+    }, embedder, { ...semantic, vectorIndex, reranker }, cfg.apiToken, { ...cfg, memoryDir }, maintenance, extractProfileDraft, choro, profileFacts, kb, diary, backfill, profileDigest, workspaceGateNotice);
     disposers.push(api.dispose);
 
     // dsh-go 原生面板：只有宿主提供 dshGo 服务（dsh-go 手机 App）时才挂载。

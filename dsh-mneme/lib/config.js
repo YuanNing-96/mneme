@@ -1372,7 +1372,16 @@ export const Config = z.object({
   // 未开时不生效。手动名单是精确的 session id 匹配。
   sessionGateEnabled: z.boolean().default(false),
   sessionGateSubagents: z.boolean().default(true),
-  sessionGateSessions: z.array(z.string()).default([])
+  sessionGateSessions: z.array(z.string()).default([]),
+
+  // 2026-12-19 工作区门控（黑名单）：名单目录及子目录下打开的会话不激活本插件。
+  // 命中后除 #539 无痕（不注入、不蒸馏等）之外，还要把 mneme 工具从该会话的模型
+  // 工具列表里藏掉——这是一次会话级的使用判断，不是存储层的作用域隔离。
+  // 判定读会话创建时写入 header.cwd 的路径，与 distillExcludeProjects 同口径；
+  // 会话中途用 bash cd 到名单目录不会改变会话归属。当前只做黑名单；名单为空或
+  // 总开关关着时行为逐字节不变，将来需要白名单时再在这里加方向。
+  workspaceGateEnabled: z.boolean().default(false),
+  workspaceGateProjects: z.array(z.string()).default([])
 });
 
 // Fields forced to false by the light-mode preset. Everything not listed here

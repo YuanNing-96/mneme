@@ -2247,6 +2247,26 @@ test("capacity warning: card wired with fail-closed unknown rendering", () => {
   }
 });
 
+// 2026-12-19：先正常用过、后来才加入黑名单的目录里已经有会话。加入黑名单
+// 不会删掉旧记忆，这条提示要出现在状态页顶部（不是折叠的明细里），否则
+// 用户会以为“停用”同时清掉了旧笔记。
+test("workspace gate notice: status page warns about existing sessions and keeps old memories", () => {
+  assert.ok(clientSource.includes("function WorkspaceGateNotice"), "the status page needs a dedicated notice component");
+  assert.ok(clientSource.includes("h(WorkspaceGateNotice, { t })"), "the notice must render in the status page");
+  assert.ok(clientSource.includes('j && j.workspaceGate'), "the notice reads the workspaceGate block from /health");
+  assert.ok(clientSource.includes('t("memory.status.workspaceGate.body").replace("{n}", String(info.sessions ?? 0))'),
+    "the notice body must name the legacy session count");
+  for (const key of [
+    "memory.status.workspaceGate.title",
+    "memory.status.workspaceGate.body",
+    "memory.status.workspaceGate.sessions",
+    "memory.status.workspaceGate.foot"
+  ]) {
+    const occurrences = clientSource.split(`"${key}"`).length - 1;
+    assert.ok(occurrences >= 2, `i18n key ${key} must exist in both zh and en (got ${occurrences})`);
+  }
+});
+
 // --- issue #386 第 1 条：独立服务只读卡片 ---
 // 卡片展示 dsh-mneme-serve 示例命令并支持复制。关键锁：命令不能写成
 // `npx dsh-mneme-serve …` —— bin 名与包名不同，裸 npx 会尝试安装一个不存在

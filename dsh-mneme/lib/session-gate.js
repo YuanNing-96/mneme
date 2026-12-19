@@ -1,6 +1,8 @@
 // #539 逐会话无痕闸门：总开关关闭时保留既有行为；每个消费点读取同一份配置，
 // 因此配置对象更新后，下一次操作即按新值判定。
 
+import { isExcludedProject } from "./distill-guard.js";
+
 const readField = (target, key) => {
   try {
     return target?.[key];
@@ -85,10 +87,33 @@ export function createSessionGate(config) {
     childSessions.add(id);
   };
 
-  const isEnabled = () => read(config, "sessionGateEnabled") === true;
+  const workspaceProjects = () => {
+    const list = read(config, "workspaceGateProjects");
+    return Array.isArray(list) ? list : [];
+  };
+
+  /**
+   * 2026-12-19 工作区黑名单：只看会话创建时的 header.cwd，与 distillExcludeProjects
+   * 共用同一份路径归一化/前缀比较。只做黑名单，所以拿不到 cwd 时放行（fail-open），
+   * 不会因为读不到路径就把一个普通会话也关掉。
+   */
+  const isWorkspaceOff = (sessionOrId) => {
+    if (read(config, "workspaceGateEnabled") !== true) return false;
+    const projects = workspaceProjects();
+    if (!projects.length) return false;
+    if (!sessionOrId || typeof sessionOrId !== "object") return false;
+    const header = headerOfSession(sessionOrId);
+    return isExcludedProject(read(header, "cwd"), projects);
+  };
+
+  // 两套门都算“这个门在工作”：pipeline-nudge 等日志扫描只看 isEnabled，不补这一
+  // 项就会只按会话 id 过滤、漏掉工作区名单里的日志。
+  const isEnabled = () => read(config, "sessionGateEnabled") === true
+    || (read(config, "workspaceGateEnabled") === true && workspaceProjects().length > 0);
 
   const isOff = (sessionOrId) => {
-    if (!isEnabled()) return false;
+    if (isWorkspaceOff(sessionOrId)) return true;
+    if (read(config, "sessionGateEnabled") !== true) return false;
     // id 只服务两件事：手动名单的精确匹配、已观察子会话的记账查询。它**不是**
     // 判定子会话的前提——#539 明写「子会话在首个 session/event 之前就可能组装
     // 上下文」，那时过去只有会话对象、未必有可用 id。以前在这里 `if (!id) return
@@ -102,5 +127,5 @@ export function createSessionGate(config) {
     return typeof sessionOrId === "object" && sessionOrId !== null && isChild(sessionOrId);
   };
 
-  return { observe, isEnabled, isOff };
+  return { observe, isEnabled, isOff, isWorkspaceOff };
 }

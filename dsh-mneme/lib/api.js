@@ -283,7 +283,7 @@ function parseBody(text) {
 // 不传时日记路由一律 503 diary-unavailable（装配缺件），而不是伪装成「用户没开」。
 // 与 choro 同一套 503/409 分叉：#497 定下「503 = 环境缺件，409 = 用户没开」。
 // 顺序是刻意的：kb 先占第 13 位（它先合进 main），diary 追加在其后，谁先合谁靠前。
-export function createApi(ctx, service, settings, commands, embedder, semantic = null, apiToken = "", config = null, maintenance = null, profileExtract = null, choro = null, facts = null, kb = null, diary = null, backfill = null, profileDigest = null) {
+export function createApi(ctx, service, settings, commands, embedder, semantic = null, apiToken = "", config = null, maintenance = null, profileExtract = null, choro = null, facts = null, kb = null, diary = null, backfill = null, profileDigest = null, workspaceGateNotice = null) {
   const disposers = [];
 
   // #182 注入状态探测：面板状态页的「极简模式下注入按宿主设计关闭」提示需要
@@ -3366,6 +3366,7 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
       // 把容量数字一起藏掉，所以每个分支都带上。getCapacityHealth 自身 fail-safe
       // （读失败回 status:"unknown"）；?.() 兜住没接线的老 mock service（此时显式
       // capacity:null，面板渲染成「未知」，不冒充正常）。
+      const workspaceGate = workspaceGateNotice?.snapshot?.() ?? null;
       let capacity = null;
       try {
         capacity = service.getCapacityHealth?.() ?? null;
@@ -3377,11 +3378,11 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
         state = service.getMirrorHealth?.() ?? null;
       } catch {
         // read failure is itself a health signal: do not report a false clean
-        sendJson(res, 200, { mirror: { dirty: null, status: "unknown", last_error: null, last_attempt: null, success_at: null }, capacity });
+        sendJson(res, 200, { mirror: { dirty: null, status: "unknown", last_error: null, last_attempt: null, success_at: null }, capacity, workspaceGate });
         return;
       }
       if (!state) {
-        sendJson(res, 200, { mirror: { dirty: null, status: "unknown", last_error: null, last_attempt: null, success_at: null }, capacity });
+        sendJson(res, 200, { mirror: { dirty: null, status: "unknown", last_error: null, last_attempt: null, success_at: null }, capacity, workspaceGate });
         return;
       }
       // Real read failure surfaces as dirty === null (peer blocker 5): report
@@ -3389,7 +3390,8 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
       if (state.dirty === null) {
         sendJson(res, 200, {
           mirror: { dirty: null, status: "unknown", last_error: null, last_attempt: null, success_at: null },
-          capacity
+          capacity,
+          workspaceGate
         });
         return;
       }
@@ -3408,7 +3410,8 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
           last_attempt: state.last_attempt ?? null,
           success_at: state.success_at ?? null
         },
-        capacity
+        capacity,
+        workspaceGate
       });
     }
   });
